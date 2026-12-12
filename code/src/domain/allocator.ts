@@ -1,5 +1,6 @@
+import type { CaseScopeRow } from './schemas.js';
 import type { Candidate, CaseContext } from './model.js';
-import { candidateLimit, isAllocatable, roundMoney } from './metrics.js';
+import { candidateLimit, isAllocatable, percent, roundMoney } from './metrics.js';
 import { extractSequentialScopeIds } from './intent.js';
 
 export type ProjectedAllocation = {
@@ -14,6 +15,26 @@ export type AllocationChoice = {
   candidate: Candidate;
   amountUsd: number;
   projected?: ProjectedAllocation;
+  fixedOption?: FixedOptionProjection;
+};
+
+export type FixedOptionLeg = {
+  adId: string;
+  scopeId: string;
+  amountUsd: number;
+  outcomes: number;
+  installs: number;
+  uninstalls: number;
+};
+
+export type FixedOptionProjection = {
+  label: string;
+  legs: FixedOptionLeg[];
+  outcomes: number;
+  spendUsd: number;
+  installs: number;
+  uninstalls: number;
+  secondaryValue: number | null;
 };
 
 export type AllocationMode = 'default' | 'sequential' | 'full_budget_alternative' | 'fixed_options' | 'none';
@@ -66,6 +87,10 @@ export function allocate(context: CaseContext): AllocationResult {
   }
   if (context.fullBudgetAlternatives) {
     return allocateFullBudgetAlternative(context);
+  }
+  if (/fixed booking options|Buy each option at most once|cannot be prorated/i.test(context.request.question)) {
+    const fixed = allocateFixedOptions(context);
+    if (fixed.choices.length > 0) return fixed;
   }
   const sequence = extractSequentialScopeIds(context);
   if (sequence) return allocateSequential(context, sequence);
@@ -168,8 +193,7 @@ function allocateSequential(context: CaseContext, sequence: string[]): Allocatio
   };
 }
 
-function allocateFullBudgetAlternative(context: CaseContext): AllocationResult {
-  const budget = context.request.budget_usd;
+function allocateFullBudgetAlternative(context: CaseContext): AllocationResult {  const budget = context.request.budget_usd;
   const incentive = context.request.incentive_cost_usd ?? 0;
   const eligible = context.candidates.filter((candidate) => isAllocatable(candidate) && thresholdPass(candidate, context));
   const alternatives: Array<{ candidate: Candidate; projected: ProjectedAllocation }> = [];
@@ -209,4 +233,194 @@ function allocateFullBudgetAlternative(context: CaseContext): AllocationResult {
     mode: 'full_budget_alternative',
     note: 'Selected the full-budget reservation with the largest positive projected net contribution.',
   };
+}
+
+type ParsedOption = FixedOptionProjection;
+
+function allocateFixedOptions(context: CaseContext): AllocationResult {
+  const budget = context.request.budget_usd;
+  const options = parseFixedOptions(context);
+  if (options.length === 0) {
+    return { choices: [], unallocatedUsd: roundMoney(budget), mode: 'none', note: 'The fixed booking options could not be read from the request.' };
+  }
+  const marketCap = parseMarketCap(context.request.question);
+  const feasible: ParsedOption[] = [];
+  for (let mask = 1; mask < 1 << options.length; mask += 1) {
+    const subset = options.filter((_, index) => (mask & (1 << index)) !== 0);
+    const legKeys = new Set<string>();
+    let overlap = false;
+    for (const option of subset) {
+      for (const leg of option.legs) {
+        const key = `${leg.adId}|${leg.scopeId}`;
+        if (legKeys.has(key)) overlap = true;
+        legKeys.add(key);
+      }
+    }
+    if (overlap) continue;
+    const spend = roundMoney(subset.reduce((sum, option) => sum + option.spendUsd, 0));
+    if (spend > budget + 0.011) continue;
+    const installs = subset.reduce((sum, option) => sum + option.installs, 0);
+    const uninstalls = subset.reduce((sum, option) => sum + option.uninstalls, 0);
+    const combined = percent(uninstalls, installs);
+    if (combined === null || combined > context.request.secondary_limit_pct + 0.011) continue;
+    if (marketCap !== null) {
+      const perScope = new Map<string, { installs: number; uninstalls: number }>();
+      for (const leg of subset.flatMap((option) => option.legs)) {
+        const bucket = perScope.get(leg.scopeId) ?? { installs: 0, uninstalls: 0 };
+        bucket.installs += leg.installs;
+        bucket.uninstalls += leg.uninstalls;
+        perScope.set(leg.scopeId, bucket);
+      }
+      if ([...perScope.values()].some((bucket) => (percent(bucket.uninstalls, bucket.installs) ?? 0) > marketCap + 0.011)) continue;
+    }
+    feasible.push({
+      label: subset.map((option) => option.label).join(' + '),
+      legs: subset.flatMap((option) => option.legs),
+      outcomes: subset.reduce((sum, option) => sum + option.outcomes, 0),
+      spendUsd: spend,
+      installs,
+      uninstalls,
+      secondaryValue: combined,
+    });
+  }
+  if (feasible.length === 0) {
+    return {
+      choices: [],
+      unallocatedUsd: roundMoney(budget),
+      mode: 'none',
+      note: 'No fixed booking option fits the budget and both secondary limits.',
+    };
+  }
+  feasible.sort((a, b) => {
+    if (context.request.objective === 'cost_per_outcome') {
+      const aRate = a.outcomes > 0 ? a.spendUsd / a.outcomes : Number.POSITIVE_INFINITY;
+      const bRate = b.outcomes > 0 ? b.spendUsd / b.outcomes : Number.POSITIVE_INFINITY;
+      return aRate - bRate || b.outcomes - a.outcomes || a.spendUsd - b.spendUsd;
+    }
+    return b.outcomes - a.outcomes || a.spendUsd - b.spendUsd;
+  });
+  const winner = feasible[0]!;
+  const choices: AllocationChoice[] = [];
+  for (const leg of winner.legs) {
+    const candidate = context.candidates.find(
+      (row) => row.ad.ad_id === leg.adId && row.scope.scope_id === leg.scopeId,
+    );
+    if (!candidate) continue;
+    choices.push({ candidate, amountUsd: leg.amountUsd, fixedOption: winner });
+  }
+  if (choices.length === 0) {
+    return { choices: [], unallocatedUsd: roundMoney(budget), mode: 'none', note: 'The selected booking option has no matching eligible delivery.' };
+  }
+  return {
+    choices,
+    unallocatedUsd: roundMoney(budget - winner.spendUsd),
+    mode: 'fixed_options',
+    note: `Booked the ${winner.label}: ${winner.outcomes} projected first fulfilled app orders for $${roundMoney(winner.spendUsd)} with ${winner.uninstalls} uninstalls from ${winner.installs} installs (${winner.secondaryValue}%), meeting the ${context.request.secondary_operator} ${context.request.secondary_limit_pct}% limit.`,
+  };
+}
+
+function parseFixedOptions(context: CaseContext): ParsedOption[] {
+  const question = context.request.question;
+  const options: ParsedOption[] = [];
+  const standalonePattern =
+    /([A-Z][A-Za-z0-9 ’'-]{1,32}):\s*spend \$([\d,.]+) on (ad_\d+) in ([A-Za-z][A-Za-z .’'-]{1,40}?) for (\d+) qualifying orders from (\d+) installs with (\d+) expected uninstalls?\./g;
+  for (const match of question.matchAll(standalonePattern)) {
+    const label = match[1]!.trim();
+    const amountUsd = Number(match[2]!.replace(/,/g, ''));
+    const adId = match[3]!;
+    const region = match[4]!.trim();
+    const outcomes = Number(match[5]);
+    const installs = Number(match[6]);
+    const uninstalls = Number(match[7]);
+    const scope = matchScopeByRegion(context, region);
+    if (!scope) continue;
+    if (!legFitsCaps(context, adId, scope.scope_id, amountUsd)) continue;
+    options.push({
+      label,
+      legs: [{ adId, scopeId: scope.scope_id, amountUsd, outcomes, installs, uninstalls }],
+      outcomes,
+      spendUsd: amountUsd,
+      installs,
+      uninstalls,
+      secondaryValue: percent(uninstalls, installs),
+    });
+  }
+
+  const bundleSentence = question.match(/[^.]*bundle[^.]*\./i)?.[0] ?? '';
+  if (/bundle/i.test(bundleSentence)) {
+    const legs: FixedOptionLeg[] = [];
+    const legPattern = /(?:spend\s+)?\$([\d,.]+) on (?:(?<region>[A-Za-z][A-Za-z .’'-]*?)\s+)?(?<ad>ad_\d+) for (?<outcomes>\d+)(?: qualifying orders)?/gi;
+    for (const match of bundleSentence.matchAll(legPattern)) {
+      const amountUsd = Number(match.groups!.amount?.replace(/,/g, '') ?? match[1]?.replace(/,/g, '') ?? '');
+      const adId = match.groups!.ad ?? match[2]!;
+      const outcomes = Number(match.groups!.outcomes ?? match[3]);
+      const region = match.groups!.region?.trim() ?? '';
+      const scope = region ? matchScopeByRegion(context, region) : null;
+      const candidate = scope
+        ? context.candidates.find((row) => row.ad.ad_id === adId && row.scope.scope_id === scope.scope_id)
+        : context.candidates.find((row) => row.ad.ad_id === adId);
+      if (!candidate) continue;
+      legs.push({ adId, scopeId: candidate.scope.scope_id, amountUsd, outcomes, installs: 0, uninstalls: 0 });
+    }
+    if (legs.length >= 2) {
+      const projections = [...question.matchAll(/(\d+)\s+(?:uninstalls?\s+)?from\s+(\d+)\s+([A-Za-z][A-Za-z .’'-]*?)\s+installs/gi)].map(
+        (match) => ({ uninstalls: Number(match[1]), installs: Number(match[2]), region: match[3]!.trim().toLowerCase() }),
+      );
+      for (const leg of legs) {
+        const scope = context.scopes.find((row) => row.scope_id === leg.scopeId);
+        const region = (scope?.region ?? '').toLowerCase();
+        const projection =
+          projections.find((row) => row.region === region) ??
+          projections.find((row) => row.region.includes(region) || region.includes(row.region));
+        if (projection) {
+          leg.uninstalls = projection.uninstalls;
+          leg.installs = projection.installs;
+        }
+      }
+      const capOk = legs.every((leg) => legFitsCaps(context, leg.adId, leg.scopeId, leg.amountUsd));
+      if (capOk && legs.every((leg) => leg.installs > 0)) {
+        options.push({
+          label: bundleSentence.match(/([A-Za-z][A-Za-z -]*bundle)\s*:/i)?.[1]?.toLowerCase() ?? 'bundle',
+          legs,
+          outcomes: legs.reduce((sum, leg) => sum + leg.outcomes, 0),
+          spendUsd: roundMoney(legs.reduce((sum, leg) => sum + leg.amountUsd, 0)),
+          installs: legs.reduce((sum, leg) => sum + leg.installs, 0),
+          uninstalls: legs.reduce((sum, leg) => sum + leg.uninstalls, 0),
+          secondaryValue: percent(
+            legs.reduce((sum, leg) => sum + leg.uninstalls, 0),
+            legs.reduce((sum, leg) => sum + leg.installs, 0),
+          ),
+        });
+      }
+    }
+  }
+  return options;
+}
+
+function legFitsCaps(context: CaseContext, adId: string, scopeId: string, amountUsd: number): boolean {
+  const scope = context.scopes.find((row) => row.scope_id === scopeId);
+  if (!scope || scope.eligible !== 1) return false;
+  const candidate = context.candidates.find((row) => row.ad.ad_id === adId && row.scope.scope_id === scopeId);
+  if (!candidate) return false;
+  if (scope.max_spend_usd !== null && amountUsd > scope.max_spend_usd + 0.011) return false;
+  if (candidate.adLimitCapUsd !== null && amountUsd > candidate.adLimitCapUsd + 0.011) return false;
+  return true;
+}
+
+function matchScopeByRegion(context: CaseContext, region: string): CaseScopeRow | null {
+  const needle = region.trim().toLowerCase();
+  return (
+    context.scopes.find((scope) => (scope.region ?? '').toLowerCase() === needle) ??
+    context.scopes.find((scope) => (scope.region ?? '').toLowerCase().includes(needle)) ??
+    null
+  );
+}
+
+function parseMarketCap(question: string): number | null {
+  const match = question.match(/(\d+(?:\.\d+)?)%\s+uninstall cap in every funded market/i);
+  return match ? Number(match[1]) : null;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

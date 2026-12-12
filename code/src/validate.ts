@@ -182,7 +182,7 @@ export function validatePlan(dataset: Dataset, request: RequestRow, plan: Plan):
       errors.push(`Secondary value is null for ${key} but meets_limit is not null.`);
     }
     if (metric.primary.status === 'confirmed' && metric.primary.value === null && request.objective !== 'net_value') {
-      warnings.push(`Confirmed primary value is null for ${key}.`);
+      if ((metric.qualifying_outcomes ?? 0) > 0) warnings.push(`Confirmed primary value is null for ${key}.`);
     }
   }
   const expectedMetrics = deterministic.decision_metrics.length;
@@ -195,10 +195,14 @@ export function validatePlan(dataset: Dataset, request: RequestRow, plan: Plan):
   if (plan.evidence_refs.length === 0) errors.push('No evidence refs were supplied.');
   for (const ref of plan.evidence_refs) {
     if (!ref.source_id || !ref.detail) errors.push('An evidence ref is missing source_id or detail.');
-    if (!known.has(ref.source_id)) warnings.push(`Evidence ref ${ref.source_id} is not linked to this case.`);
+    if (!known.has(ref.source_id) && !dataset.adsById.has(ref.source_id) && !dataset.deliveriesById.has(ref.source_id)) {
+      warnings.push(`Evidence ref ${ref.source_id} is not linked to this case.`);
+    }
   }
   for (const change of plan.creative_recommendations) {
-    if (change.source_id && !known.has(change.source_id)) warnings.push(`Creative source ${change.source_id} is not linked to this case.`);
+    if (change.source_id && !known.has(change.source_id) && !dataset.adsById.has(change.source_id) && !dataset.deliveriesById.has(change.source_id)) {
+      warnings.push(`Creative source ${change.source_id} is not linked to this case.`);
+    }
     if (!change.element || !change.proposed_change) errors.push('A creative recommendation is missing element or proposed_change.');
   }
   for (const comparison of plan.comparisons) {

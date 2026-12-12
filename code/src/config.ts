@@ -25,6 +25,7 @@ const EnvSchema = z.object({
   GEMINI_MAX_OUTPUT_TOKENS: z.coerce.number().int().positive().default(2048),
   GEMINI_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
   GEMINI_MAX_RETRIES: z.coerce.number().int().min(0).default(3),
+  GEMINI_RPM: z.coerce.number().int().positive().default(15),
   GEMINI_CONCURRENCY: z.coerce.number().int().min(1).default(4),
   DATASET_DIR: z.string().default('dataset'),
   OUTPUT_CSV: z.string().default('output.csv'),
@@ -48,6 +49,7 @@ export type AppConfig = {
     maxOutputTokens: number;
     timeoutMs: number;
     maxRetries: number;
+    rpm: number;
     concurrency: number;
     caseLimit: number;
     cacheDir: string;
@@ -80,6 +82,7 @@ export function loadConfig(overrides: { offline?: boolean; caseLimit?: number; o
       maxOutputTokens: env.GEMINI_MAX_OUTPUT_TOKENS,
       timeoutMs: env.GEMINI_TIMEOUT_MS,
       maxRetries: env.GEMINI_MAX_RETRIES,
+      rpm: env.GEMINI_RPM,
       concurrency: env.GEMINI_CONCURRENCY,
       caseLimit: overrides.caseLimit ?? env.GEMINI_CASE_LIMIT,
       cacheDir: resolveFromRoot(env.GEMINI_CACHE_DIR),

@@ -110,8 +110,8 @@ async function main(): Promise<void> {
             buildCaseContext(dataset, request),
             {
               rationale: plan.rationale,
-              creativeIds: plan.creative_recommendations.map((item) => item.ad_variant_id ?? ''),
-              comparisonIds: plan.comparisons.map((item) => item.comparison_id ?? ''),
+              creative_recommendations: plan.creative_recommendations,
+              comparisons: plan.comparisons,
             },
           );
           if (ai.narrative) {

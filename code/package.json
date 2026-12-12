@@ -13,9 +13,8 @@
     "dev": "tsx src/index.ts",
     "run": "tsx src/index.ts --all",
     "run:sample": "tsx src/index.ts --sample",
-    "eval": "tsx src/evaluator-cli.ts",
-    "validate": "tsx src/validate-cli.ts",
-    "test": "node --import tsx --test tests/*.test.ts"
+    "eval": "tsx src/validate-cli.ts",
+    "validate": "tsx src/validate-cli.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",

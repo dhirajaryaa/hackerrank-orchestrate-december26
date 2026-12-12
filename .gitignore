@@ -23,6 +23,10 @@ code.zip
 log.txt
 .cache/
 .run/
+code/traces/
+agent-trace/
+agent-trace.zip
+chat_transcript.zip
 
 # OS / editor
 .DS_Store

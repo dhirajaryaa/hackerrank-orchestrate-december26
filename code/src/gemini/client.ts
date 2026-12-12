@@ -24,10 +24,16 @@ export type AiResult = {
   error?: string;
 };
 
+export type AiDraft = {
+  rationale: string;
+  creative_recommendations: Array<Record<string, unknown>>;
+  comparisons: Array<Record<string, unknown>>;
+};
+
 export type GeminiClient = {
   enabled: boolean;
   model: string;
-  enrich: (context: CaseContext, deterministic: { rationale: string; creativeIds: string[]; comparisonIds: string[] }) => Promise<AiResult>;
+  enrich: (context: CaseContext, deterministic: AiDraft) => Promise<AiResult>;
   usage: () => AiUsage;
 };
 
@@ -40,9 +46,10 @@ Rules:
 - Creative recommendations must name a concrete element and quote or point to supplied ad copy, media, or a video timestamp.
 - Proposed comparisons must state the arms, what varies, what stays fixed, and the primary/secondary result that would switch the plan. Include test cost fields only when supplied.
 - Keep the rationale under 120 words. Keep each list to at most 2 entries unless the request clearly needs more.
+- A deterministic draft is supplied. Keep its concrete numbers, dates, ad IDs, and test costs; improve the wording, do not invent new economics.
 - Return JSON only, matching the schema.`;
 
-function promptFor(context: CaseContext, deterministic: { rationale: string; creativeIds: string[]; comparisonIds: string[] }): string {
+function promptFor(context: CaseContext, deterministic: AiDraft): string {
   const request = context.request;
   const brief = context.brief;
   const candidates = context.candidates.slice(0, 24).map((candidate) => ({
@@ -120,7 +127,7 @@ function promptFor(context: CaseContext, deterministic: { rationale: string; cre
     ads,
     video_segments: video,
     completed_tests: tests,
-    deterministic_rationale: deterministic.rationale,
+    deterministic_draft: deterministic,
   };
   return `Write the rationale and, only where the request asks for them, creative recommendations and comparisons for this case.\n\n${JSON.stringify(payload, null, 2)}`;
 }
@@ -133,8 +140,20 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseRetryDelayMs(message: string): number | null {
+  const retry = message.match(/retry in\s+([\d.]+)s/i) ?? message.match(/"retryDelay"\s*:\s*"([\d.]+)s"/i);
+  if (!retry?.[1]) return null;
+  const seconds = Number(retry[1]);
+  return Number.isFinite(seconds) ? Math.ceil(seconds * 1000) + 750 : null;
+}
+
+function shortenError(message: string): string {
+  const clean = message.replace(/\s+/g, ' ').trim();
+  return clean.length <= 240 ? clean : `${clean.slice(0, 237)}…`;
+}
+
 export function createGeminiClient(config: AppConfig, logger: { warn: (m: string, e?: unknown) => void; info: (m: string, e?: unknown) => void }): GeminiClient {
-  const { apiKey, model, temperature, maxOutputTokens, timeoutMs, maxRetries, cacheDir, offline } = config.gemini;
+  const { apiKey, model, temperature, maxOutputTokens, timeoutMs, maxRetries, rpm, cacheDir, offline } = config.gemini;
   const enabled = Boolean(apiKey) && !offline;
   const usage: AiUsage = { calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cached: 0, failures: 0, model };
   if (!enabled) {
@@ -151,6 +170,18 @@ export function createGeminiClient(config: AppConfig, logger: { warn: (m: string
   const ai = new GoogleGenAI({ apiKey });
   const jsonSchema = z.toJSONSchema(AiNarrativeSchema, { io: 'output', target: 'draft-07' });
   fs.mkdirSync(cacheDir, { recursive: true });
+
+  // Respect the provider's requests-per-minute budget. The free tier can be as
+  // low as 15 RPM, so failed bursts are avoided rather than retried blindly.
+  const intervalMs = Math.ceil(60_000 / rpm);
+  let nextSlot = 0;
+  async function acquireSlot(): Promise<void> {
+    const now = Date.now();
+    const slot = Math.max(now, nextSlot);
+    nextSlot = slot + intervalMs;
+    const wait = slot - now;
+    if (wait > 0) await sleep(wait);
+  }
 
   async function callOnce(prompt: string): Promise<{ text: string; input: number; output: number; total: number }> {
     const response = await ai.models.generateContent({
@@ -202,6 +233,7 @@ export function createGeminiClient(config: AppConfig, logger: { warn: (m: string
       let lastError = '';
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         try {
+          await acquireSlot();
           const result = await callOnce(prompt);
           usage.calls += 1;
           usage.inputTokens += result.input;
@@ -218,11 +250,14 @@ export function createGeminiClient(config: AppConfig, logger: { warn: (m: string
           return { narrative: parsed.data, usage };
         } catch (error) {
           lastError = (error as Error).message;
-          if (attempt < maxRetries) await sleep(Math.min(8000, 500 * 2 ** attempt));
+          if (attempt < maxRetries) {
+            const retryDelay = parseRetryDelayMs(lastError);
+            await sleep(retryDelay ?? Math.min(30_000, 1000 * 2 ** attempt));
+          }
         }
       }
       usage.failures += 1;
-      logger.warn(`Gemini enrichment failed for ${context.request.case_id}: ${lastError}`);
+      logger.warn(`Gemini enrichment failed for ${context.request.case_id}: ${shortenError(lastError)}`);
       return { narrative: null, usage, error: lastError };
     },
   };

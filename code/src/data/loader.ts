@@ -37,6 +37,7 @@ export type Dataset = {
   peerScopes: CaseScopeRow[];
   deliveriesByScope: Map<string, DeliveryRow[]>;
   deliveriesById: Map<string, DeliveryRow>;
+  deliveriesByAd: Map<string, DeliveryRow[]>;
   outcomesByDelivery: Map<string, OutcomeReportRow[]>;
   secondaryByDelivery: Map<string, SecondaryReportRow[]>;
   limitsByScopeAd: Map<string, AdLimitRow[]>;
@@ -195,6 +196,7 @@ export function loadDataset(datasetDir: string): Dataset {
       existing.push(delivery);
       deliveriesByScope.set(delivery.scope_id, existing);
     }
+    const deliveriesByAd = groupBy(deliveries, (row) => row.ad_id);
     for (const rows of deliveriesByScope.values()) rows.sort((a, b) => a.delivery_date.localeCompare(b.delivery_date) || a.delivery_id.localeCompare(b.delivery_id));
 
     const outcomesByDelivery = groupBy(outcomes, (row) => row.delivery_id);
@@ -227,6 +229,7 @@ export function loadDataset(datasetDir: string): Dataset {
       peerScopes,
       deliveriesByScope,
       deliveriesById,
+      deliveriesByAd,
       outcomesByDelivery,
       secondaryByDelivery,
       limitsByScopeAd,

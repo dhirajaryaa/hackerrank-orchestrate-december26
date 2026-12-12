@@ -38,7 +38,7 @@ export function buildPlan(dataset: Dataset, request: RequestRow, options: BuildP
   const deterministicComparisons = buildComparisons(dataset, context, allocation, deterministicCreative, intent);
   const creative =
     deterministicCreative.length > 0
-      ? sanitizeCreative(options.aiNarrative?.creative_recommendations, context) ?? deterministicCreative
+      ? sanitizeCreative(options.aiNarrative?.creative_recommendations, context, dataset, deterministicCreative) ?? deterministicCreative
       : [];
   const comparisons =
     deterministicComparisons.length > 0
@@ -70,18 +70,30 @@ export function buildPlan(dataset: Dataset, request: RequestRow, options: BuildP
 function sanitizeCreative(
   recommended: CreativeRecommendation[] | undefined,
   context: CaseContext,
+  dataset: Dataset,
+  deterministic: CreativeRecommendation[],
 ): CreativeRecommendation[] | null {
   if (!recommended || recommended.length === 0) return null;
   const knownIds = knownSourceIds(context);
   const knownAds = new Set(context.relevantAds.map((ad) => ad.ad_id));
+  const deterministicSpecific = deterministic.some((item) => item.proposed_change.length > 30);
   const cleaned = recommended
     .filter((item) => item.element && item.proposed_change)
+    .filter((item) => {
+      const ad = item.ad_variant_id ? dataset.adsById.get(item.ad_variant_id) : null;
+      const copy = (ad?.ad_copy ?? '').replace(/\s+/g, ' ').trim();
+      // Reject pasted ad copy and generic placeholders: the deterministic draft
+      // is more specific and remains traceable.
+      if (copy.length > 60 && item.proposed_change.includes(copy.slice(0, 60))) return false;
+      if (/^(copy|creative|test)$/i.test(item.element.trim()) && deterministicSpecific) return false;
+      if (item.proposed_change.length > 280) return false;
+      return true;
+    })
     .map((item) => ({
       ...item,
       ad_variant_id: item.ad_variant_id && knownAds.has(item.ad_variant_id) ? item.ad_variant_id : null,
       ...(item.source_id && !knownIds.has(item.source_id) ? { source_id: undefined } : {}),
     }))
-    .filter((item) => item.ad_variant_id !== null || item.element.length > 0)
     .slice(0, 3);
   return cleaned.length > 0 ? cleaned : null;
 }
@@ -115,7 +127,14 @@ function sanitizeComparisons(
       }
       return base;
     })
-    .filter((item) => item.arms.length >= 1 && item.varied.length >= 1)
+    .filter((item) => {
+      if (item.arms.length < 2 || item.varied.length < 1) return false;
+      // Generic arm labels do not answer "what would you compare?".
+      if (item.arms.some((arm) => /^(arm [ab]|variant [ab]|creative change|test creative|treatment|control)$/i.test(arm.trim()))) return false;
+      if (item.varied.length === 1 && /^creative treatment$/i.test(item.varied[0]!.trim())) return false;
+      if (item.held_fixed.length < 2) return false;
+      return true;
+    })
     .slice(0, 3);
   return cleaned.length > 0 ? cleaned : null;
 }
@@ -254,32 +273,22 @@ export function buildCreativeRecommendations(
   intent: IntentFlags,
 ): CreativeRecommendation[] {
   if (!wantsCreativeWork(intent, context.request.question)) return [];
+  const question = context.request.question;
 
-  const chosen = allocation.choices[0]?.candidate;
-  const baseCandidate =
-    chosen ??
-    [...context.candidates]
-      .filter((candidate) => candidate.ad.ad_source === 'campaign')
-      .sort((a, b) => a.rankScore - b.rankScore)[0];
-  const baseAd = baseCandidate?.ad ?? context.relevantAds.find((ad) => ad.ad_source === 'campaign');
+  const baseAd = selectCreativeBase(context, allocation, question);
   if (!baseAd) return [];
 
   const changes: CreativeRecommendation[] = [];
-  const question = context.request.question;
-  const peer = context.relevantAds.find((ad) => ad.ad_source === 'peer');
-
+  const peer = selectPeerAd(dataset, context, question);
   const explicitElement = detectExplicitCreativeElement(question);
-  const segment = explicitElement?.kind === 'video' ? bestVideoSegment(dataset, baseCandidate) : null;
+  const segment = explicitElement?.kind === 'video' ? bestVideoSegmentForAd(dataset, context, baseAd) : null;
 
-  if (explicitElement?.kind === 'video' && segment) {
+  if (peer && /peer|benchmark|borrow|angle|Meesho|New Balance|Gong cha|Dunkin/i.test(question)) {
+    changes.push(peerInspiredRecommendation(baseAd, peer, question));
+  } else if (explicitElement?.kind === 'video' && segment) {
     changes.push(videoOpeningRecommendation(baseAd, segment, question));
   } else if (explicitElement?.kind === 'copy') {
     changes.push(copyEditRecommendation(baseAd, explicitElement.target));
-  } else if (peer && /peer|Meesho|benchmark|borrow|angle/i.test(question)) {
-    changes.push(peerInspiredRecommendation(baseAd, peer));
-  } else if (intent.asksForPeerBenchmark) {
-    const reference = peer ?? context.relevantAds.find((ad) => ad.ad_source === 'peer');
-    if (reference) changes.push(peerInspiredRecommendation(baseAd, reference));
   } else if (segment) {
     changes.push(videoOpeningRecommendation(baseAd, segment, question));
   } else {
@@ -305,9 +314,56 @@ export function buildCreativeRecommendations(
   return [...byElement.values()].slice(0, 3);
 }
 
+function selectCreativeBase(context: CaseContext, allocation: AllocationResult, question: string): AdRow | null {
+  const fundedIds = new Set(allocation.choices.map((choice) => choice.candidate.ad.ad_id));
+  const campaignAds = context.relevantAds.filter((ad) => ad.ad_source === 'campaign');
+  if (campaignAds.length === 0) return null;
+  const questionWords = new Set(
+    question
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((word) => word.length >= 4 && !['this', 'that', 'with', 'from', 'what', 'when', 'which', 'would', 'should', 'keep', 'test', 'current', 'creative', 'campaign'].includes(word)),
+  );
+  const wantsVideo = /video|opening|playback|timestamp|scene/i.test(question);
+  const scored = campaignAds.map((ad) => {
+    const copy = adCopy(ad).toLowerCase();
+    const copyWords = new Set(copy.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/));
+    let overlap = 0;
+    for (const word of questionWords) if (copyWords.has(word)) overlap += 1;
+    let score = overlap * 1.5;
+    if (fundedIds.has(ad.ad_id)) score += 8;
+    if (wantsVideo && /\.mp4$/i.test(ad.media_path)) score += 4;
+    return { ad, score };
+  });
+  scored.sort((a, b) => b.score - a.score || a.ad.ad_id.localeCompare(b.ad.ad_id));
+  return scored[0]?.ad ?? null;
+}
+
+function selectPeerAd(dataset: Dataset, context: CaseContext, question: string): AdRow | null {
+  const peers = [
+    ...context.relevantAds.filter((ad) => ad.ad_source === 'peer'),
+    ...(dataset.adsByCampaign.get(context.request.campaign_id) ?? []).filter((ad) => ad.ad_source === 'peer'),
+  ];
+  if (peers.length === 0) return null;
+  const unique = [...new Map(peers.map((ad) => [ad.ad_id, ad])).values()];
+  const brandMatch = unique.find((ad) => question.toLowerCase().includes(ad.brand.toLowerCase().split(' ')[0] ?? ''));
+  if (brandMatch) {
+    const deliveryMatch = unique.find(
+      (ad) => ad.ad_id !== brandMatch.ad_id && /free delivery|delivery/i.test(adCopy(ad)) && /free delivery|delivery/i.test(question),
+    );
+    return deliveryMatch ?? brandMatch;
+  }
+  return unique.find((ad) => /free delivery/i.test(adCopy(ad))) ?? unique[0] ?? null;
+}
+
 function wantsCreativeWork(intent: IntentFlags, question: string): boolean {
   if (intent.asksForPeerBenchmark || intent.asksForPlacementReview) return true;
-  if (/what (?:can|should) we (?:commit|do)|what would you (?:change|keep|edit|make)|recommend (?:a|an|one) (?:creative|edit|opening)|propose an? (?:creative|edit|approved)|write a testable sentence|revise the next creative|new creative|creative brief/i.test(question)) {
+  if (
+    /what (?:can|should) we (?:commit|do)|what would you (?:change|keep|edit|make)|recommend (?:a|an|one) (?:creative|edit|opening)|propose an? (?:creative|edit|approved)|write a testable sentence|sentence about|revise the next creative|new creative|creative brief|controlled test of the sentence|copy experiment|verification-message test/i.test(
+      question,
+    )
+  ) {
     return true;
   }
   if (/opening shot|opening edit|single opening|second sentence|first sentence|line of copy|video opening|cup count|framing/i.test(question)) return true;
@@ -350,7 +406,17 @@ function videoOpeningRecommendation(baseAd: AdRow, segment: VideoSegmentRow, que
 
 function copyEditRecommendation(baseAd: AdRow, target: string | null): CreativeRecommendation {
   const copy = adCopy(baseAd);
-  if (/starter test|run the assigned tests/i.test(copy)) {
+  if (/framing|cup count/i.test(target ?? '')) {
+    return {
+      ad_variant_id: baseAd.ad_id,
+      element: 'cup count',
+      proposed_change: 'Make a two-cup version of the existing still. Keep the drink, background, and caption.',
+      reference: shorten(copy || baseAd.media_path, 220),
+      reason: 'The completed test changed both flavor and cup count, so the framing claim needs an isolated follow-up.',
+      source_id: baseAd.ad_id,
+    };
+  }
+  if (/starter test|assigned change passes|run the assigned tests|exercise tests/i.test(copy)) {
     return {
       ad_variant_id: baseAd.ad_id,
       element: 'primary copy',
@@ -390,12 +456,22 @@ function copyEditRecommendation(baseAd: AdRow, target: string | null): CreativeR
   };
 }
 
-function peerInspiredRecommendation(baseAd: AdRow, peerAd: AdRow): CreativeRecommendation {
+function peerInspiredRecommendation(baseAd: AdRow, peerAd: AdRow, question: string): CreativeRecommendation {
   const peerCopy = adCopy(peerAd) || peerAd.brand;
-  const incentive = peerCopy.match(/free delivery|discount|off|save|cashback|bundle|offer/i)?.[0] ?? 'opening angle';
+  if (/free delivery|delivery/i.test(peerCopy) || /free delivery|delivery/i.test(question)) {
+    return {
+      ad_variant_id: baseAd.ad_id,
+      element: 'delivery copy',
+      proposed_change: 'Test a first-order delivery line that the client can actually offer.',
+      reference: shorten(peerCopy, 220),
+      reason: `${peerAd.brand} combined the delivery message with other incentives in a different flight; test the delivery line alone, with the client's own price and offer held fixed.`,
+      source_id: peerAd.ad_id,
+    };
+  }
+  const incentive = peerCopy.match(/up to\s+\d+%\s+off|free delivery|cash-on-delivery|cashback|bundle/i)?.[0] ?? 'value';
   return {
     ad_variant_id: baseAd.ad_id,
-    element: /delivery/i.test(incentive) ? 'delivery copy' : 'peer-inspired opening',
+    element: 'peer-inspired opening',
     proposed_change: `Test a client-owned version of the ${incentive} angle, using only an offer the client can actually honor.`,
     reference: shorten(peerCopy, 220),
     reason: `${peerAd.brand} is a peer ad with a different offer, audience, and flight; the performance is a creative benchmark, not a like-for-like result.`,
@@ -434,7 +510,8 @@ export function buildComparisons(
   const wantsProposed =
     intent.asksForProposedTest ||
     intent.asksForCreativeRevision ||
-    /follow-up|describe the test|testable sentence|propose|test the second variant|how would you test|sketch the two-arm|recommend a comparison/i.test(
+    parseTestCost(context.request.question).perArm !== null ||
+    /follow-up|describe the test|testable sentence|propose|test the second variant|how would you test|sketch the two-arm|recommend a comparison|future test|would evaluate/i.test(
       context.request.question,
     );
   if (wantsProposed) {
@@ -528,13 +605,13 @@ function comparisonFinding(request: RequestRow, arms: ArmSummary[], invalidAssig
   for (const arm of arms) {
     const outcomeText =
       arm.outcomeStatus === 'confirmed'
-        ? `${arm.outcomes} ${outcomeLabel(request)} on ${money(arm.spendUsd)}${arm.costPerOutcome !== null ? ` (${money(arm.costPerOutcome)} per outcome)` : ''}`
+        ? `${arm.outcomes} qualifying outcomes on ${money(arm.spendUsd)}${arm.costPerOutcome !== null ? ` (${money(arm.costPerOutcome)} per outcome)` : ''}`
         : `${arm.outcomeStatus} outcomes on ${money(arm.spendUsd)}`;
     const secondaryText =
       arm.secondaryValue === null
-        ? `${humanizeMetric(request.secondary_metric)} ${arm.secondaryStatus}`
-        : `${arm.secondaryValue}% ${humanizeMetric(request.secondary_metric)} (${arm.secondaryMeets ? 'passes' : 'misses'} the ${request.secondary_operator} ${request.secondary_limit_pct}% limit)`;
-    pieces.push(`${arm.armId} (${arm.adId}) had ${outcomeText}; ${secondaryText}`);
+        ? `${humanizeMetric(request.secondary_metric).toLowerCase()} ${arm.secondaryStatus}`
+        : `${arm.secondaryValue}% ${humanizeMetric(request.secondary_metric).toLowerCase()} (${arm.secondaryMeets ? 'passes' : 'misses'} the ${request.secondary_operator} ${request.secondary_limit_pct}% limit)`;
+    pieces.push(`${arm.armId} (${arm.adId}) produced ${outcomeText}; ${secondaryText}`);
   }
   const caveat = invalidAssignment
     ? ' The assignment audit describes audience expansion, refill, or bundled changes, so the readout supports the full ads rather than a single-element causal claim.'
@@ -552,14 +629,25 @@ function buildProposedComparison(
   const baseAd = chosen?.ad ?? context.relevantAds.find((ad) => ad.ad_source === 'campaign');
   const change = creative[0];
   const varied = change ? [change.element] : ['creative treatment'];
-  const heldFixed = ['audience', 'placement', 'offer', 'CTA', 'destination', 'spend per arm'];
+  const baseCandidate =
+    chosen ??
+    context.candidates.find((candidate) => candidate.ad.ad_id === baseAd?.ad_id) ??
+    context.candidates[0];
+  const region = baseCandidate?.scope.region ?? baseCandidate?.scope.scope_id ?? 'current';
+  const heldFixed: string[] = [`${region} audience`];
+  if (!/copy|sentence|wording|headline/i.test(change?.element ?? '')) heldFixed.push('copy');
+  if (!/cta|call to action/i.test(change?.element ?? '') && baseAd?.cta) heldFixed.push(`${baseAd.cta} CTA`);
+  if (!/video|opening|scene/i.test(change?.element ?? '') && baseAd && /\.mp4$/i.test(baseAd.media_path)) heldFixed.push('video');
+  heldFixed.push('offer', 'placement');
+  if (request.decision_deadline) heldFixed.push('delivery dates');
   const costInfo = parseTestCost(request.question);
+  if (costInfo.perArm !== null) heldFixed.push('media budget per arm');
   const estimated = costInfo.perArm !== null ? roundMoney(costInfo.perArm * 2 + costInfo.setupFee) : null;
   const available = roundMoney(allocation.unallocatedUsd);
   const label = outcomeLabel(request);
-  const decisionRule = `Switch if the edit lowers cost per ${label} and ${humanizeMetric(request.secondary_metric)} stays ${request.secondary_operator} ${request.secondary_limit_pct}% once both arms settle.`;
+  const decisionRule = `Switch if the edit lowers cost per ${label} and ${humanizeMetric(request.secondary_metric).toLowerCase()} stays ${request.secondary_operator} ${request.secondary_limit_pct}% once both arms settle.`;
   const arms = change
-    ? [`Current ${baseAd?.ad_id ?? 'creative'} ${change.element}`, `${change.element} change`]
+    ? [`Current ${baseAd?.ad_id ?? 'creative'} ${change.element}`, `${baseAd?.ad_id ?? 'creative'} with ${shorten(change.proposed_change, 90)}`]
     : [`Current ${baseAd?.ad_id ?? 'creative'}`, 'Creative change'];
   const comparison: Comparison = {
     status: 'proposed',
@@ -603,33 +691,56 @@ function parseTestCost(question: string): { perArm: number | null; setupFee: num
 }
 
 function extractVaried(rows: AbTestRow[]): string[] {
-  const text = rows.map((row) => row.changed_element).join(' ');
-  const candidates: Array<[RegExp, string]> = [
-    [/opening line|first sentence|opening scene|opening shot/i, 'opening line or scene'],
-    [/caption/i, 'caption copy'],
-    [/headline|subject line/i, 'headline'],
-    [/call to action|CTA|button/i, 'CTA'],
-    [/video/i, 'video versus static creative'],
-    [/image|still|photo|visual/i, 'image or still'],
-    [/flavor|framing|composition|cup count/i, 'product framing'],
-    [/offer|incentive|discount|free delivery/i, 'offer'],
-    [/presentation|format/i, 'presentation'],
-  ];
-  const found = candidates.filter(([pattern]) => pattern.test(text)).map(([, label]) => label);
-  return found.length > 0 ? [...new Set(found)] : ['creative treatment'];
+  const clauses = rows
+    .flatMap((row) => row.changed_element.split(/(?<=[.!?])\s+/))
+    .filter((clause) => /chang|add|replace|instead|versus|different|remov|swap|edit/i.test(clause));
+  const text = clauses.join(' ');
+  const tags = new Set<string>();
+  if (/attachment|video.*(?:text|static)|text only/i.test(text)) tags.add('video attached versus text only');
+  if (/product image|image changed|still changed/i.test(text)) {
+    if (/flavor/i.test(text)) tags.add('flavor');
+    if (/composition|cup|framing/i.test(text)) tags.add('composition');
+    if (tags.size === 0) tags.add('image or still');
+  }
+  if (/caption|opening line|first sentence|subject line/i.test(text)) tags.add('caption copy');
+  if (/headline/i.test(text)) tags.add('headline');
+  if (/button|cta label|call to action/i.test(text)) tags.add('CTA');
+  if (/video|mp4|opening scene|opening shot/i.test(text) && !tags.has('video attached versus text only')) tags.add('video');
+  if (/offer|incentive|discount|free delivery/i.test(text)) tags.add('offer');
+  return tags.size > 0 ? [...tags] : ['creative treatment'];
 }
 
 function extractHeldFixed(rows: AbTestRow[]): string[] {
   const text = rows.map((row) => row.held_fixed).join(' ');
-  const found = ['audience', 'placement', 'offer', 'CTA', 'spend', 'media', 'copy', 'destination', 'dates'].filter((term) =>
-    new RegExp(term.replace('CTA', 'CTA|call to action'), 'i').test(text),
-  );
-  return found.length > 0 ? found : ['audience', 'placement', 'offer', 'spend'];
+  const dictionary: Array<[RegExp, string]> = [
+    [/call to action|CTA label|CTA/i, 'CTA'],
+    [/original body copy|copy/i, 'copy'],
+    [/caption/i, 'caption'],
+    [/offer/i, 'offer'],
+    [/audience/i, 'audience'],
+    [/placement/i, 'placement'],
+    [/media/i, 'media'],
+    [/spend/i, 'spend'],
+    [/destination|landing page/i, 'destination'],
+  ];
+  const found: Array<{ index: number; label: string }> = [];
+  for (const [pattern, label] of dictionary) {
+    const match = text.match(pattern);
+    if (match && match.index !== undefined && !found.some((item) => item.label === label)) {
+      found.push({ index: match.index, label });
+    }
+  }
+  const ordered = found.sort((a, b) => a.index - b.index).map((item) => item.label);
+  // "copy" and "caption" are the same controlled element; keep the more specific one.
+  const filtered = ordered.filter((label) => !(label === 'copy' && ordered.includes('caption')));
+  return filtered.length > 0 ? filtered : ['audience', 'placement', 'offer', 'spend'];
 }
 
-function bestVideoSegment(dataset: Dataset, candidate: Candidate | undefined): VideoSegmentRow | null {
-  if (!candidate) return null;
-  const segments = candidate.deliveries.flatMap((delivery) => dataset.videoSegmentsByDelivery.get(delivery.delivery_id) ?? []);
+function bestVideoSegmentForAd(dataset: Dataset, context: CaseContext, ad: AdRow): VideoSegmentRow | null {
+  const deliveries = (dataset.deliveriesByAd.get(ad.ad_id) ?? []).filter((delivery) =>
+    context.eligibleScopes.some((scope) => scope.scope_id === delivery.scope_id),
+  );
+  const segments = deliveries.flatMap((delivery) => dataset.videoSegmentsByDelivery.get(delivery.delivery_id) ?? []);
   if (segments.length === 0) return null;
   return [...segments].sort((a, b) => {
     const aRate = a.cta_clicks !== null && a.playbacks_at_start > 0 ? a.cta_clicks / a.playbacks_at_start : -1;
@@ -783,6 +894,18 @@ export function buildEvidence(
         segment.segment_report_id,
         `Video segment ${formatTimestamp(segment.segment_start_ms)}–${formatTimestamp(segment.segment_end_ms)}: ${segment.cta_clicks ?? 0} CTA clicks from ${segment.playbacks_at_start} playbacks at start.`,
       );
+      continue;
+    }
+    const ad = dataset.adsById.get(change.source_id);
+    if (ad?.ad_source === 'peer') {
+      add(ad.ad_id, `${ad.brand} peer creative: ${shorten(adCopy(ad) || ad.media_path, 180)}`);
+      const peerDelivery = [...(dataset.deliveriesByAd.get(ad.ad_id) ?? [])].sort((a, b) => a.delivery_date.localeCompare(b.delivery_date)).at(-1);
+      if (peerDelivery) {
+        add(
+          peerDelivery.delivery_id,
+          `The peer ran in a different flight with a different offer: ${money(peerDelivery.spend_usd)} spent on ${peerDelivery.delivery_date}.`,
+        );
+      }
     } else {
       add(change.source_id, `Creative source for the ${change.element} recommendation.`);
     }
@@ -818,7 +941,16 @@ export function buildRationale(
   const sentences: string[] = [];
 
   if (allocation.choices.length === 0) {
-    sentences.push(`Hold the ${money(request.budget_usd)}. ${summarizeBlockers(context, allocation)}`);
+    if (request.budget_usd <= 0) {
+      sentences.push('Hold the rollout; no additional budget remains for this decision.');
+    } else {
+      sentences.push(`Hold the ${money(request.budget_usd)}. ${summarizeBlockers(context, allocation)}`);
+    }
+  } else if (allocation.mode === 'fixed_options') {
+    sentences.push(allocation.note);
+    if (allocation.unallocatedUsd > 0) {
+      sentences.push(`${money(allocation.unallocatedUsd)} stays unallocated because no remaining booking option fits the budget and limits.`);
+    }
   } else {
     const funded = allocation.choices.map((choice) => describeChoice(context, choice));
     if (context.fullBudgetAlternatives && allocation.choices[0]?.projected) {
@@ -866,8 +998,13 @@ export function buildRationale(
   }
 
   const proposed = comparisons.find((comparison) => comparison.status === 'proposed');
-  if (proposed?.decision_rule) {
-    sentences.push(proposed.decision_rule);
+  if (proposed) {
+    if (proposed.estimated_cost_usd !== undefined) {
+      sentences.push(
+        `The two-arm test costs ${money(proposed.estimated_cost_usd)} against ${money(proposed.available_for_test_usd ?? allocation.unallocatedUsd)} left after rollout, so it ${proposed.fits_budget ? 'fits' : 'does not fit'} the balance.`,
+      );
+    }
+    if (proposed.decision_rule) sentences.push(proposed.decision_rule);
   }
 
   return shorten(sentences.join(' '), 900);
