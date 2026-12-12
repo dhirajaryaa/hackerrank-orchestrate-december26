@@ -1,0 +1,31 @@
+# Secrets / local env (env.sample is tracked intentionally)
+.env
+.env.*
+!.env.sample
+
+# Node / TypeScript
+**/node_modules/
+code/dist/
+dist/
+coverage/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+
+# Python (legacy skeletons removed)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated submission artifacts (keep out of version control per AGENTS.md)
+output.csv
+code.zip
+log.txt
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Stray SQLite read-only URI side-effect files
+dataset/file:*
