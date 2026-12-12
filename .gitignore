@@ -21,6 +21,8 @@ __pycache__/
 output.csv
 code.zip
 log.txt
+.cache/
+.run/
 
 # OS / editor
 .DS_Store
